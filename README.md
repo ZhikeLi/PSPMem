@@ -88,19 +88,6 @@ This script:
 
 ## Workloads and Trace Files
 
-### Trace File Format
-
-Input traces should follow this format (space-separated):
-```
-<timestamp_ns> <ignored> <address> <length> <type>
-```
-
-Where:
-- `timestamp_ns`: Access timestamp in nanoseconds
-- `address`: Memory address (physical or virtual)
-- `length`: Access length in bytes
-- `type`: 0 for write, 1 for read
-
 ### Supported Workloads
 
 PSPMem has been evaluated with two types of workloads:
