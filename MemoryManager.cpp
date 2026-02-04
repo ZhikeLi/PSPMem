@@ -19,18 +19,21 @@ MemoryManager::MemoryManager(HardwareProfiler& profiler)
       current_hotness_threshold(0),
       promoted_cache_lines_in_epoch(0),
       ping_pong_cache_lines_in_epoch(0),
-      stats_header_printed(false) 
+      stats_header_printed(false),
+      ddr_victim_used_bytes(0),
+      cxl_victim_used_bytes(0),
+      threshold_update_counter(0) 
 {
-    // 初始化组关联结构 - DDR
+    // Initialize set-associative structure - DDR
     uint64_t ddr_pages = HOST_DDR_SIZE_BYTES / PAGE_SIZE_BYTES;
     num_ddr_sets = ddr_pages / CFLRU_ASSOCIATIVITY;
     if (num_ddr_sets == 0) num_ddr_sets = 1; 
     ddr_lru_sets.resize(num_ddr_sets);
     ddr_set_used_bytes.resize(num_ddr_sets, 0);
-    // 计算每组的字节容量限制
+    // Calculate byte capacity limit per set
     ddr_bytes_per_set = HOST_DDR_SIZE_BYTES / num_ddr_sets;
 
-    // 初始化组关联结构 - CXL Cache
+    // Initialize set-associative structure - CXL Cache
     uint64_t cxl_cache_pages = CXL_DRAM_CACHE_SIZE_BYTES / PAGE_SIZE_BYTES;
     num_cxl_cache_sets = cxl_cache_pages / CFLRU_ASSOCIATIVITY;
     if (num_cxl_cache_sets == 0) num_cxl_cache_sets = 1; 
@@ -39,7 +42,16 @@ MemoryManager::MemoryManager(HardwareProfiler& profiler)
     cxl_bytes_per_set = CXL_DRAM_CACHE_SIZE_BYTES / num_cxl_cache_sets;
 }
 
-double MemoryManager::handle_access(const MemoryAccess& access) {
+// Optimized hash function: Resolves set conflicts caused by continuous pages
+size_t MemoryManager::calculate_set_index(uint64_t page_id, size_t num_sets) const {
+    // Simple XOR hash: Fold high bits into low bits to scatter sequential page_ids
+    uint64_t hash = page_id;
+    hash ^= (page_id >> 11); // Mix high bits
+    hash ^= (page_id >> 22); // Mix again
+    return hash % num_sets;
+}
+
+void MemoryManager::handle_access(const MemoryAccess& access) {
     periodic_stats.lines_processed++;
     access.is_write ? periodic_stats.write_reqs++ : periodic_stats.read_reqs++;
 
@@ -63,8 +75,18 @@ double MemoryManager::handle_access(const MemoryAccess& access) {
             latency = access.is_write ? HOST_DDR_WRITE_LATENCY : HOST_DDR_READ_LATENCY;
             periodic_stats.ddr_hit_count++;
             periodic_stats.ddr_bytes_accessed += CACHE_LINE_SIZE;
-            size_t set_index = access.page_id % num_ddr_sets;
+            // size_t set_index = access.page_id % num_ddr_sets;
+            size_t set_index = calculate_set_index(access.page_id, num_ddr_sets);
             update_lru_on_access(access.page_id, set_index, true);
+            break;
+        }
+        case MemoryTier::HOST_DDR_VICTIM: {
+            // Resurrect to Set
+            resurrect_from_victim(access.page_id, access.cache_line_offset, true);
+            // Treat as DDR hit after resurrection (or maybe slightly higher latency? User didn't specify, assume DDR latency)
+            latency = access.is_write ? HOST_DDR_WRITE_LATENCY : HOST_DDR_READ_LATENCY;
+            periodic_stats.ddr_hit_count++;
+            periodic_stats.ddr_bytes_accessed += CACHE_LINE_SIZE;
             break;
         }
         case MemoryTier::CXL_DRAM_CACHE: {
@@ -72,8 +94,17 @@ double MemoryManager::handle_access(const MemoryAccess& access) {
             periodic_stats.cxl_dram_cache_hit_count++;
             periodic_stats.cxl_cache_bytes_accessed += CACHE_LINE_SIZE; 
             hw_profiler.process_cxl_access(access); 
-            size_t set_index = access.page_id % num_cxl_cache_sets;
+            // size_t set_index = access.page_id % num_cxl_cache_sets;
+            size_t set_index = calculate_set_index(access.page_id, num_cxl_cache_sets);
             update_lru_on_access(access.page_id, set_index, false);
+            break;
+        }
+        case MemoryTier::CXL_CACHE_VICTIM: {
+            resurrect_from_victim(access.page_id, access.cache_line_offset, false);
+            latency = access.is_write ? CXL_DRAM_WRITE_LATENCY : CXL_DRAM_READ_LATENCY;
+            periodic_stats.cxl_dram_cache_hit_count++;
+            periodic_stats.cxl_cache_bytes_accessed += CACHE_LINE_SIZE;
+            hw_profiler.process_cxl_access(access);
             break;
         }
         case MemoryTier::CXL_NAND: {
@@ -84,6 +115,11 @@ double MemoryManager::handle_access(const MemoryAccess& access) {
         }
     }
 
+    // Update cache line access statistics
+    if (access.timestamp - hw_profiler.last_stats_timestamp >= CACHE_LINE_STATS_INTERVAL_NS) {
+        hw_profiler.update_cache_line_statistics(access.timestamp);
+    }
+
     if (access.is_write) {
         MemoryTier current_tier = page_meta.placement_map[access.cache_line_offset];
         if (current_tier != MemoryTier::CXL_NAND) {
@@ -92,75 +128,27 @@ double MemoryManager::handle_access(const MemoryAccess& access) {
     }
 
     periodic_stats.total_latency += latency;
-    return latency;
 }
 
 void MemoryManager::load_page_from_nand(PageMetadata& page_meta, const MemoryAccess& access) {
     periodic_stats.nand_reads++; 
 
     uint64_t bytes_to_load = 0;
-    std::vector<int> ddr_slice_indices;
+    std::vector<int> slices_to_load;
     for (int i = 0; i < CACHE_LINES_PER_PAGE; ++i) {
         if (page_meta.placement_map[i] == MemoryTier::CXL_NAND) {
             bytes_to_load += CACHE_LINE_SIZE;
-            ddr_slice_indices.push_back(i);
+            slices_to_load.push_back(i);
         }
     }
     if (bytes_to_load == 0) return; 
 
-    size_t set_index = page_meta.page_id % num_cxl_cache_sets;
+    // size_t set_index = page_meta.page_id % num_cxl_cache_sets;
+    size_t set_index = calculate_set_index(access.page_id, num_cxl_cache_sets);
 
-    // 使用组内字节容量判断
-    while (cxl_set_used_bytes[set_index] + bytes_to_load > cxl_bytes_per_set) {
+    make_space_for_cxl_insertion(set_index, bytes_to_load, -1);
 
-        uint64_t victim_page_id = find_victim_in_set_cflru(set_index, cxl_dram_cache_lru_sets);
-
-        if (victim_page_id == page_meta.page_id) {
-            if (cxl_dram_cache_used_bytes + bytes_to_load <= CXL_DRAM_CACHE_SIZE_BYTES) {
-                // 因为简单哈希造成每个set_index的页面数量不一（有多有少），所以组关联策略让页面切片占不满内存，因此减少set_index的虚拟内存占用，cxl_dram_cache_used_bytes物理内存占用不变，负责记录真实总体内存占用
-                if (cxl_set_used_bytes[set_index] >= bytes_to_load) { 
-                    cxl_set_used_bytes[set_index] -= bytes_to_load;
-                } else {
-                    cxl_set_used_bytes[set_index] = 0;
-                }
-            }
-            break;
-        }
-        if (victim_page_id == -1) {
-            std::cerr << "FATAL ERROR: CXL Cache Set " << set_index << " full but no victim found." << std::endl;
-            exit(1);
-        }
-        
-        evict_page_from_cxl_cache(victim_page_id);
-    }
-
-    // bool is_in_cxl_cache = (cxl_dram_cache_map.find(page_meta.page_id) != cxl_dram_cache_map.end());
-    // if (!is_in_cxl_cache) {
-    //     // 使用组内字节容量判断
-    //     while (cxl_set_used_bytes[set_index] + bytes_to_load > cxl_bytes_per_set) {
-    //          uint64_t victim_page_id = find_victim_in_set_cflru(set_index, cxl_dram_cache_lru_sets);
-    //          if (victim_page_id == -1) {
-    //              std::cerr << "FATAL ERROR: CXL Cache Set " << set_index << " full but no victim found." << std::endl;
-    //              exit(1);
-    //          }
-    //          evict_page_from_cxl_cache(victim_page_id);
-    //     }
-    // } else {
-    //     // 页面已在Cache中，但数据量增加，仍需检查空间
-    //     while (cxl_set_used_bytes[set_index] + bytes_to_load > cxl_bytes_per_set) {
-    //          uint64_t victim_page_id = find_victim_in_set_cflru(set_index, cxl_dram_cache_lru_sets);
-    //          if (victim_page_id == page_meta.page_id) break; // 防止驱逐自己
-    //          if (victim_page_id == -1) break;
-    //          evict_page_from_cxl_cache(victim_page_id);
-    //     }
-    // }
-
-    // for (int i = 0; i < CACHE_LINES_PER_PAGE; ++i) {
-    //     if (page_meta.placement_map[i] == MemoryTier::CXL_NAND) {
-    //         page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
-    //     }
-    // }
-    for (int i : ddr_slice_indices) {
+    for (int i : slices_to_load) {
         page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
     }
     cxl_dram_cache_used_bytes += bytes_to_load; 
@@ -182,29 +170,123 @@ void MemoryManager::update_hotness_threshold_and_policy(uint64_t current_timesta
 
     double ping_pong_severity_P = (promoted_cache_lines_in_epoch > 0) ? static_cast<double>(ping_pong_cache_lines_in_epoch) / promoted_cache_lines_in_epoch : 0.0;
 
-    double p_adjustment_factor = (1.0 / (1 + std::exp(1.0 / 2.0 - k1 * bw_den_ratio)) + 1.0 / 2.0) / (1.0 / (1 + std::exp(-k2 * ping_pong_severity_P)) + 1.0 / 2.0); 
+    double pre_p = current_p; // debug
+
+    // double p_adjustment_factor = (1.0 / (1 + std::exp(1.0 / 2.0 - k1 * bw_den_ratio)) + 1.0 / 2.0) / (1.0 / (1 + std::exp(-k2 * ping_pong_severity_P)) + 1.0 / 2.0); 
+    double p_adjustment_factor = (1.0 / (1 + std::exp(1.0 / 2.0 - k1 * bw_den_ratio)) + 1.0 / 2.0) / (1.0 / (1 + std::exp(2.0 / 5.0 - k2 * ping_pong_severity_P)) + 1.0 / 2.0); 
     double activity_weight = 1.0 / (1 + std::exp(k0 * (1.0 - periodic_stats.lines_processed / ACTIVITY_THRESHOLD_LINES)));
     p_adjustment_factor = 1.0 + activity_weight * (p_adjustment_factor - 1.0); 
     current_p *= p_adjustment_factor;
     current_p = std::max(NEOMEM_P_MIN, std::min(NEOMEM_P_MAX, current_p));
 
-    auto hot_pages_with_counts = hw_profiler.get_top_k_hot_pages();
-    if (!hot_pages_with_counts.empty()) {
-        size_t threshold_index = static_cast<size_t>(hot_pages_with_counts.size() * current_p);
-        threshold_index = std::min(threshold_index, hot_pages_with_counts.size() - 1);
-        current_hotness_threshold = hot_pages_with_counts[threshold_index].second;
-    } else {
-        current_hotness_threshold = -1; 
+    // Enable MIGRATION_QUOTA_BYTES_PER_SEC
+    double epoch_duration_s = static_cast<double>(THR_UPDATE_INTERVAL_NS) / 1e9;
+    uint64_t migrated_bytes_in_epoch = periodic_stats.promotion_bytes;
+    double migration_rate_bytes_per_sec = (epoch_duration_s > 0) ? migrated_bytes_in_epoch / epoch_duration_s : 0;
+    if (migration_rate_bytes_per_sec > MIGRATION_QUOTA_BYTES_PER_SEC) {
+        double new_p = current_p;
+        double adj_p = MIGRATION_QUOTA_BYTES_PER_SEC / migration_rate_bytes_per_sec;
+        current_p = std::max(adj_p * current_p, current_p / 2.0);
+        current_p = std::max(NEOMEM_P_MIN, current_p);
+        std::cerr << "Debug: The migration rate: " << migration_rate_bytes_per_sec << ", the pre_p: " << pre_p << ", reduce to the new_p: " <<  new_p << " to the cur_p: " << current_p << std::endl;
     }
 
-    // --- 严格恢复原始打印格式 ---
+    // Method (1): Percentage of hot cache lines in hot pages
+    uint64_t total_hot_cache_lines = 0;
+    auto hot_pages_with_counts = hw_profiler.get_top_k_hot_pages();
+    // Count how many hot cache lines are accessed in top_k hot pages
+    for(auto page_info : hot_pages_with_counts) {
+        size_t lines_count = hw_profiler.get_sparsity_map(page_info.first).count();
+        total_hot_cache_lines += lines_count;
+    }
+    
+    // 递增诊断计数器
+    // threshold_update_counter++;
+    
+    // // 每10个周期输出一次详细的CMS诊断信息
+    // if (threshold_update_counter % 10 == 0) {
+    //     std::cout << "\n[DEBUG CMS Analysis #" << threshold_update_counter 
+    //               << " at " << current_timestamp << " ns]\n";
+    //     std::cout << "  Hot pages count: " << hot_pages_with_counts.size() << "\n";
+    //     std::cout << "  Total hot cache lines: " << total_hot_cache_lines << "\n";
+        
+    //     if (!hot_pages_with_counts.empty()) {
+    //         std::cout << "  Max hotness: " << hot_pages_with_counts.front().second << "\n";
+    //         std::cout << "  Min hotness: " << hot_pages_with_counts.back().second << "\n";
+    //         std::cout << "  Median hotness: " << hot_pages_with_counts[hot_pages_with_counts.size()/2].second << "\n";
+    //         std::cout << "  90th percentile: " << hot_pages_with_counts[hot_pages_with_counts.size()/10].second << "\n";
+            
+    //         // 统计热度分布（分桶统计）
+    //         std::map<uint32_t, int> hotness_distribution;
+    //         // 使用对数桶: [1-10), [10-100), [100-1000), [1000-10000), [10000+)
+    //         for (const auto& p : hot_pages_with_counts) {
+    //             uint32_t hotness = p.second;
+    //             uint32_t bucket = 0;
+    //             if (hotness >= 10000) bucket = 10000;
+    //             else if (hotness >= 1000) bucket = 1000;
+    //             else if (hotness >= 100) bucket = 100;
+    //             else if (hotness >= 10) bucket = 10;
+    //             else bucket = 1;
+    //             hotness_distribution[bucket]++;
+    //         }
+            
+    //         std::cout << "  Hotness distribution:\n";
+    //         for (const auto& kv : hotness_distribution) {
+    //             std::cout << "    [" << kv.first << "+): " << kv.second << " pages\n";
+    //         }
+            
+    //         // 统计相对于threshold的分布
+    //         std::cout << "  Threshold: " << current_hotness_threshold << "\n";
+    //         int count_very_hot = 0, count_hot = 0, count_warm = 0;
+    //         for (const auto& p : hot_pages_with_counts) {
+    //             if (p.second > current_hotness_threshold * 2) count_very_hot++;
+    //             else if (p.second > current_hotness_threshold) count_hot++;
+    //             else count_warm++;
+    //         }
+    //         std::cout << "  Very hot (>2x threshold): " << count_very_hot << " pages\n";
+    //         std::cout << "  Hot (>threshold): " << count_hot << " pages\n";
+    //         std::cout << "  Warm (<=threshold): " << count_warm << " pages\n";
+    //         std::cout << "  Current p: " << current_p * 100 << "%\n";
+    //     }
+    // }
+    if (total_hot_cache_lines > 0) {
+        uint64_t target_hot_lines = static_cast<uint64_t>(total_hot_cache_lines * current_p);
+        uint64_t accumulated_hot_lines = 0;
+        current_hotness_threshold = hot_pages_with_counts.back().second;
+
+        for (const auto& page_info : hot_pages_with_counts) {
+            accumulated_hot_lines += hw_profiler.get_sparsity_map(page_info.first).count();
+            if (accumulated_hot_lines >= target_hot_lines) {
+                current_hotness_threshold = page_info.second;
+                break;
+            }
+        }
+        // current_hotness_threshold = std::clamp(current_hotness_threshold, static_cast<uint32_t>(0), static_cast<uint32_t>(9));
+    } else {
+        current_hotness_threshold = 0; 
+    }
+
+    // Method (2): Percentage of hot pages
+    // auto hot_pages_with_counts = hw_profiler.get_top_k_hot_pages();
+    // if (!hot_pages_with_counts.empty()) {
+    //     size_t threshold_index = static_cast<size_t>(hot_pages_with_counts.size() * current_p);
+    //     threshold_index = std::min(threshold_index, hot_pages_with_counts.size() - 1);
+    //     current_hotness_threshold = hot_pages_with_counts[threshold_index].second;
+    // } else {
+    //     current_hotness_threshold = -1; 
+    // }
+
+    // Method (3): Fixed threshold
+    // current_hotness_threshold = 800;
+
+    // --- Strictly restore original print format ---
     uint64_t processed_lines = periodic_stats.lines_processed;
     double read_rate = (processed_lines > 0) ? static_cast<double>(periodic_stats.read_reqs) / processed_lines * 100.0 : 0.0;
     double total_hit_rate = (processed_lines > 0) ? static_cast<double>(periodic_stats.ddr_hit_count + periodic_stats.cxl_dram_cache_hit_count) / processed_lines * 100.0 : 0.0;
     double ddr_hit_rate = (processed_lines > 0) ? static_cast<double>(periodic_stats.ddr_hit_count) / processed_lines * 100.0 : 0.0;
     double avg_latency = (processed_lines > 0) ? periodic_stats.total_latency / processed_lines : 0.0;
-    double host_ddr_usage = (host_ddr_used_bytes / (1024.0 * 1024.0)); 
-    double cxl_dram_cache_usage = (cxl_dram_cache_used_bytes / (1024.0 * 1024.0)); 
+    double host_ddr_usage = ((host_ddr_used_bytes + ddr_victim_used_bytes) / (1024.0 * 1024.0)); 
+    double cxl_dram_cache_usage = ((cxl_dram_cache_used_bytes + cxl_victim_used_bytes) / (1024.0 * 1024.0)); 
 
     double ddr_writes_ratio = (periodic_stats.nand_writes > 0)? static_cast<double>(periodic_stats.demotion_pages) / periodic_stats.nand_writes * 100.0: 0.0;
     
@@ -222,7 +304,7 @@ void MemoryManager::update_hotness_threshold_and_policy(uint64_t current_timesta
                   << std::setw(10) << "BDR_CXL"
                   << std::setw(10) << "PPS%"
                   << std::setw(20) << "Accesses(reads%)"
-                  << std::setw(8) << "p%"
+                  << std::setw(10) << "p%"
                   << std::setw(12) << "Threshold"
                 //   << std::setw(12) << "DDRHit(%)"
                 //   << std::setw(13) << "TotalHit(%)"
@@ -258,7 +340,7 @@ void MemoryManager::update_hotness_threshold_and_policy(uint64_t current_timesta
                   << std::setw(10) << std::setprecision(4) << bw_den_ratio
                   << std::setw(10) << ping_pong_severity_P * 100
                   << std::setw(20) << std::to_string(processed_lines) + "(" + read_rate_ss.str() + "%)"
-                  << std::setw(8) << std::setprecision(4) << current_p * 100
+                  << std::setw(10) << std::setprecision(4) << current_p * 100
                   << std::setw(12) << current_hotness_threshold
                 //   << std::setw(12) << ddr_hit_rate
                 //   << std::setw(13) << total_hit_rate
@@ -304,8 +386,8 @@ void MemoryManager::execute_migration(uint64_t current_timestamp) {
     if (current_hotness_threshold > 0) {
         auto hot_pages = hw_profiler.get_top_k_hot_pages();
         for (const auto& page_info : hot_pages) {
-            if (page_info.second > current_hotness_threshold) {
-                if (periodic_stats.cache_lines_promoted >= PROMOTION_BUDGET_CACHE_LINES) break;
+            if (page_info.second >= current_hotness_threshold) {
+                // if (periodic_stats.cache_lines_promoted >= PROMOTION_BUDGET_CACHE_LINES) break;
                 promote_slice(page_info.first, hw_profiler.get_sparsity_map(page_info.first));
             } else {
                 break; 
@@ -333,92 +415,6 @@ bool MemoryManager::is_cache_line_set_accessed(uint64_t page_id, int set_index,
     return false;
 }
 
-// void MemoryManager::promote_slice(uint64_t page_id, const std::bitset<CACHE_LINES_PER_PAGE>& slice_to_promote) {
-//     if (page_table.find(page_id) == page_table.end()) return;
-//     auto& page_meta = page_table.at(page_id);
-
-//     std::bitset<CACHE_LINE_SETS_PER_PAGE> sets_to_promote;
-//     for (int set_idx = 0; set_idx < CACHE_LINE_SETS_PER_PAGE; ++set_idx) {
-//         if (is_cache_line_set_accessed(page_id, set_idx, slice_to_promote)) {
-//             sets_to_promote[set_idx] = 1;
-//         }
-//     }
-
-//     uint64_t bytes_to_promote = 0;
-//     uint64_t bytes_to_promote_cxl_cache = 0;
-//     uint64_t bytes_to_promote_nand = 0;
-//     std::vector<int> ddr_slice_indices;
-//     for (int set_idx = 0; set_idx < CACHE_LINE_SETS_PER_PAGE; ++set_idx) {
-//         if (sets_to_promote[set_idx]) {
-//             auto range = get_cache_line_set_range(set_idx);
-//             for (int i = range.first; i < range.second; ++i) {
-//                 if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
-//                     bytes_to_promote_cxl_cache += CACHE_LINE_SIZE;
-//                     ddr_slice_indices.push_back(i);
-//                 }
-//                 if (page_meta.placement_map[i] == MemoryTier::CXL_NAND) {
-//                     bytes_to_promote_nand += CACHE_LINE_SIZE;
-//                     ddr_slice_indices.push_back(i);
-//                 }
-//             }
-//         }
-//     }
-//     bytes_to_promote = bytes_to_promote_cxl_cache + bytes_to_promote_nand;
-//     if (bytes_to_promote == 0) return;
-
-//     size_t ddr_set_index = page_id % num_ddr_sets;
-//     while (ddr_set_used_bytes[ddr_set_index] + bytes_to_promote > ddr_bytes_per_set) {
-//         uint64_t victim_page_id = find_victim_in_set_cflru(ddr_set_index, ddr_lru_sets);
-//         if (victim_page_id == -1) {
-//             std::cerr << "FATAL ERROR: DDR Set " << ddr_set_index << " full but no victim found." << std::endl;
-//             exit(1);
-//         }
-//         demote_page_from_ddr(victim_page_id);
-//     }
-
-//     for (int i : ddr_slice_indices) {
-//         page_meta.placement_map[i] = MemoryTier::HOST_DDR;
-        
-//         hw_profiler.sparsity_maps[page_id][i] = 0; // 标记提升过的缓存行的稀疏位为0
-
-//         uint64_t cache_line_id = page_id * CACHE_LINES_PER_PAGE + i; // 追踪乒乓效应
-//         if (recently_demoted_cache_lines.count(cache_line_id)) {
-//             ping_pong_cache_lines_in_epoch++;
-//             recently_demoted_cache_lines.erase(cache_line_id);
-//         }
-//         promoted_cache_lines_in_epoch++;
-//     }
-
-//     if (bytes_to_promote_cxl_cache > 0) {
-//         cxl_dram_cache_used_bytes -= bytes_to_promote_cxl_cache;
-//         cxl_set_used_bytes[page_id % num_cxl_cache_sets] -= bytes_to_promote_cxl_cache;
-//         periodic_stats.total_latency += (double)bytes_to_promote_cxl_cache / CACHE_LINE_SIZE * (CXL_DRAM_READ_LATENCY + HOST_DDR_WRITE_LATENCY);
-        
-//         bool has_slice_in_cxl = false;
-//         for(int i = 0; i < CACHE_LINES_PER_PAGE; ++i) {
-//             if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
-//                 has_slice_in_cxl = true;
-//                 break;
-//             }
-//         }
-//         if (!has_slice_in_cxl && cxl_dram_cache_map.count(page_id)) {
-//             size_t cxl_set_index = page_id % num_cxl_cache_sets;
-//             update_lru_on_eviction(page_id, cxl_set_index, false);
-//         }
-//     }
-//     if (bytes_to_promote_nand > 0) {
-//         periodic_stats.nand_reads++;
-//         periodic_stats.total_latency += CXL_NAND_READ_LATENCY;
-//     }
-
-//     host_ddr_used_bytes += bytes_to_promote;
-//     ddr_set_used_bytes[ddr_set_index] += bytes_to_promote;
-    
-//     periodic_stats.promotion_bytes += bytes_to_promote;
-//     periodic_stats.cache_lines_promoted += bytes_to_promote / CACHE_LINE_SIZE;
-    
-//     update_lru_on_access(page_id, ddr_set_index, true);
-// }
 void MemoryManager::promote_slice(uint64_t page_id, const std::bitset<CACHE_LINES_PER_PAGE>& slice_to_promote) {
     if (page_table.find(page_id) == page_table.end()) return;
     auto& page_meta = page_table.at(page_id);
@@ -436,8 +432,7 @@ void MemoryManager::promote_slice(uint64_t page_id, const std::bitset<CACHE_LINE
         if (sets_to_promote[set_idx]) {
             auto range = get_cache_line_set_range(set_idx);
             for (int i = range.first; i < range.second; ++i) {
-                // if (page_meta.placement_map[i] != MemoryTier::HOST_DDR) {
-                if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
+                if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE || page_meta.placement_map[i] == MemoryTier::CXL_CACHE_VICTIM) {
                     bytes_to_promote += CACHE_LINE_SIZE;
                     ddr_slice_indices.push_back(i);
                 }
@@ -446,91 +441,59 @@ void MemoryManager::promote_slice(uint64_t page_id, const std::bitset<CACHE_LINE
     }
     if (bytes_to_promote == 0) return;
 
-    size_t ddr_set_index = page_id % num_ddr_sets;
-    while (ddr_set_used_bytes[ddr_set_index] + bytes_to_promote > ddr_bytes_per_set) {
-        uint64_t victim_page_id = find_victim_in_set_cflru(ddr_set_index, ddr_lru_sets);
-        
-        if (victim_page_id == page_id) {
-            if (host_ddr_used_bytes + bytes_to_promote <= HOST_DDR_SIZE_BYTES) {
-                if (ddr_set_used_bytes[ddr_set_index] >= bytes_to_promote) {
-                    ddr_set_used_bytes[ddr_set_index] -= bytes_to_promote;
-                } else {
-                    ddr_set_used_bytes[ddr_set_index] = 0;
-                }
-            }
-            break;
-        }
-        if (victim_page_id == -1) {
-            std::cerr << "FATAL ERROR: DDR Set " << ddr_set_index << " full but no victim found." << std::endl;
-            exit(1);
-        }
-
-        demote_page_from_ddr(victim_page_id, page_id);
-    }
+    // size_t ddr_set_index = page_id % num_ddr_sets;
+    size_t ddr_set_index = calculate_set_index(page_id, num_ddr_sets);
     
-    // uint64_t bytes_promoted_real = 0;
-    // for (int set_idx = 0; set_idx < CACHE_LINE_SETS_PER_PAGE; ++set_idx) {
-    //     if (sets_to_promote[set_idx]) {
-    //         auto range = get_cache_line_set_range(set_idx);
-    //         for (int i = range.first; i < range.second; ++i) {
-    //             if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
-    //                 page_meta.placement_map[i] = MemoryTier::HOST_DDR;
-    //                 bytes_promoted_real += CACHE_LINE_SIZE;
-    //                 cxl_dram_cache_used_bytes -= CACHE_LINE_SIZE;
-    //                 cxl_set_used_bytes[page_id % num_cxl_cache_sets] -= CACHE_LINE_SIZE;
+    // REQUIREMENT (3): Promote Logic Refinement
+    make_space_for_ddr_insertion(ddr_set_index, bytes_to_promote, page_id);
 
-    //                 hw_profiler.sparsity_maps[page_id][i] = 0; 
-
-    //                 uint64_t cache_line_id = page_id * CACHE_LINES_PER_PAGE + i;
-    //                 if (recently_demoted_cache_lines.count(cache_line_id)) {
-    //                     ping_pong_cache_lines_in_epoch++;
-    //                     recently_demoted_cache_lines.erase(cache_line_id);
-    //                 }
-    //                 promoted_cache_lines_in_epoch++;
-    //             }
-    //         }
-    //     }
-    // }
-    // if (bytes_to_promote != bytes_promoted_real) {
-    //     // std::cerr << "MISMATCH in promote_slice! Page " << page_id << " Calc: " << bytes_to_promote << " Real: " << bytes_promoted_real << std::endl;
-    //     // Fix the leak by using real bytes
-    //     bytes_to_promote = bytes_promoted_real;
-    // }
-
-    // Re-calculate bytes to remove from CXL cache because the page might have been evicted 
+    // Re-calculate bytes to remove from CXL cache because the page might have been evicted page 
     // from CXL during the demote_page_from_ddr calls above.
-    uint64_t bytes_removed_from_cxl = 0;
+    uint64_t bytes_promoted_from_cxl_cache = 0, bytes_promoted_from_cxl_dram_cache = 0, bytes_promoted_from_cxl_victim_cache = 0, bytes_promoted_from_nand = 0;
     for (int i : ddr_slice_indices) {
         // Only count bytes if they are currently in CXL_DRAM_CACHE
         // If they were evicted to NAND, they are no longer in CXL cache.
         if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
-             bytes_removed_from_cxl += CACHE_LINE_SIZE;
+             bytes_promoted_from_cxl_dram_cache += CACHE_LINE_SIZE;
+        } else if (page_meta.placement_map[i] == MemoryTier::CXL_CACHE_VICTIM) {
+             // Handle removal from VICTIM CACHE
+             remove_from_victim(page_id, i, false); // cxl_victim_cache space usage updated here
+             bytes_promoted_from_cxl_victim_cache += CACHE_LINE_SIZE;
+        } else if (page_meta.placement_map[i] == MemoryTier::CXL_NAND) {
+             // Handle removal from NAND
+             periodic_stats.nand_reads++; 
+             periodic_stats.total_latency += CXL_NAND_READ_LATENCY;
+             bytes_promoted_from_nand += CACHE_LINE_SIZE;
+             std::cerr << "Debug: Page " << page_id << " is promoted from NAND. Bytes Promoted: " << bytes_promoted_from_nand << std::endl;
         }
         
         page_meta.placement_map[i] = MemoryTier::HOST_DDR;
         
-        hw_profiler.sparsity_maps[page_id][i] = 0; // 标记提升过的缓存行的稀疏位为0
+        hw_profiler.sparsity_maps[page_id][i] = 0; // Mark the sparsity bit of promoted cache line as 0
 
-        uint64_t cache_line_id = page_id * CACHE_LINES_PER_PAGE + i; // 追踪乒乓效应
+        uint64_t cache_line_id = page_id * CACHE_LINES_PER_PAGE + i; // Track ping-pong effect
         if (recently_demoted_cache_lines.count(cache_line_id)) {
             ping_pong_cache_lines_in_epoch++;
             recently_demoted_cache_lines.erase(cache_line_id);
         }
         promoted_cache_lines_in_epoch++;
     }
+    bytes_promoted_from_cxl_cache = bytes_promoted_from_cxl_dram_cache + bytes_promoted_from_cxl_victim_cache;
 
-    if (bytes_removed_from_cxl > 0) {
-        cxl_dram_cache_used_bytes -= bytes_removed_from_cxl;
-        if (cxl_set_used_bytes[page_id % num_cxl_cache_sets] >= bytes_removed_from_cxl) {
-            cxl_set_used_bytes[page_id % num_cxl_cache_sets] -= bytes_removed_from_cxl;
+    if (bytes_promoted_from_cxl_dram_cache > 0) {
+        cxl_dram_cache_used_bytes -= bytes_promoted_from_cxl_dram_cache;
+        size_t cxl_set_index = calculate_set_index(page_id, num_cxl_cache_sets);
+        if (cxl_set_used_bytes[cxl_set_index] >= bytes_promoted_from_cxl_dram_cache) {
+            cxl_set_used_bytes[cxl_set_index] -= bytes_promoted_from_cxl_dram_cache;
         } else {
-            cxl_set_used_bytes[page_id % num_cxl_cache_sets] = 0;
+            cxl_set_used_bytes[cxl_set_index] = 0;
         }
     }
     host_ddr_used_bytes += bytes_to_promote;
     ddr_set_used_bytes[ddr_set_index] += bytes_to_promote;
     
-    periodic_stats.total_latency += (double)bytes_to_promote / CACHE_LINE_SIZE * (CXL_DRAM_READ_LATENCY + HOST_DDR_WRITE_LATENCY);
+    // periodic_stats.total_latency += (double)bytes_to_promote / CACHE_LINE_SIZE * (CXL_DRAM_READ_LATENCY + HOST_DDR_WRITE_LATENCY);
+    periodic_stats.total_latency += (double)bytes_promoted_from_cxl_cache / CACHE_LINE_SIZE * (CXL_DRAM_READ_LATENCY + HOST_DDR_WRITE_LATENCY);
     periodic_stats.promotion_bytes += bytes_to_promote;
     periodic_stats.cache_lines_promoted += bytes_to_promote / CACHE_LINE_SIZE;
     
@@ -544,9 +507,13 @@ void MemoryManager::promote_slice(uint64_t page_id, const std::bitset<CACHE_LINE
         }
     }
     if (!has_slice_in_cxl && cxl_dram_cache_map.count(page_id)) {
-        size_t cxl_set_index = page_id % num_cxl_cache_sets;
+        // size_t cxl_set_index = page_id % num_cxl_cache_sets;
+        size_t cxl_set_index = calculate_set_index(page_id, num_cxl_cache_sets);
         update_lru_on_eviction(page_id, cxl_set_index, false);
     }
+    
+    // Remove promoted hot page from top_k_heap
+    hw_profiler.pop_page_from_heap(page_id);
 }
 
 void MemoryManager::add_to_lru_back(uint64_t page_id, size_t set_index, bool is_ddr) {
@@ -560,8 +527,36 @@ void MemoryManager::add_to_lru_back(uint64_t page_id, size_t set_index, bool is_
     page_map[page_id] = std::prev(lru_sets[set_index].end());
 }
 
+bool MemoryManager::make_space_for_cxl_insertion(uint64_t set_index, uint64_t bytes_needed, uint64_t protected_page_id) {
+    // Global Check (Evict Victim First)
+    while (cxl_dram_cache_used_bytes + cxl_victim_used_bytes + bytes_needed > CXL_DRAM_CACHE_SIZE_BYTES) {
+         if (!cxl_victim_lru.empty()) {
+            evict_from_cxl_victim(protected_page_id);
+         } else {
+            break;
+         }
+    }
+
+    while (cxl_set_used_bytes[set_index] + bytes_needed > cxl_bytes_per_set) {
+        uint64_t vic = find_victim_in_set_cflru(set_index, cxl_dram_cache_lru_sets, protected_page_id);
+        if (vic == -1) { std::cerr << "FATAL ERROR: CXL Set " << set_index << " full but no victim found." << std::endl; exit(1); }
+        
+        // Check Global Space for the VIC
+        bool global_ok = (cxl_dram_cache_used_bytes + cxl_victim_used_bytes + bytes_needed <= CXL_DRAM_CACHE_SIZE_BYTES);
+        
+        if (global_ok) {
+            // Determine if we can move 'vic' to Victim Cache
+            move_existing_slices_to_victim(vic, false);
+        } else {
+             // Global Full, VC Empty. Must Evict 'vic' to NAND.
+             evict_page_from_cxl_cache(vic);
+        }
+    }
+    return true; // Space made
+}
+
 void MemoryManager::demote_page_from_ddr(uint64_t page_id, uint64_t protected_page_id) {
-    size_t set_index = page_id % num_ddr_sets;
+    size_t set_index = calculate_set_index(page_id, num_ddr_sets);
     if (ddr_map.find(page_id) == ddr_map.end()) return;
 
     auto& page_meta = page_table.at(page_id);
@@ -584,74 +579,50 @@ void MemoryManager::demote_page_from_ddr(uint64_t page_id, uint64_t protected_pa
         return;
     }
 
-    auto check_and_make_space_in_cxl = [&](uint64_t pid, uint64_t bytes) {
-        size_t cxl_idx = pid % num_cxl_cache_sets;
-        while (cxl_set_used_bytes[cxl_idx] + bytes > cxl_bytes_per_set) {
-            uint64_t vic = find_victim_in_set_cflru(cxl_idx, cxl_dram_cache_lru_sets, protected_page_id);
-            // if (vic == pid) break;
-            if (vic == page_id) {
-                if (cxl_dram_cache_used_bytes + bytes <= CXL_DRAM_CACHE_SIZE_BYTES) {
-                    if (cxl_set_used_bytes[cxl_idx] >= bytes) {
-                        cxl_set_used_bytes[cxl_idx] -= bytes;
-                    } else {
-                        cxl_set_used_bytes[cxl_idx] = 0;
-                    }
-                }
-                break;
-            }
-            if (vic == -1) { std::cerr << "FATAL CXL Full" << std::endl; exit(1); }
-            
-            evict_page_from_cxl_cache(vic);
-        }
-    };
+    // Consolidated WDE Strategy
+    bool should_demote_to_cxl = false;
+    
+    // Condition 1: Partner already in CXL and we have dirty data (Merge)
+    if (partner_in_cxl_cache && is_dirty_in_ddr) should_demote_to_cxl = true;
+    
+    // Condition 2: Full Page Dirty Demotion (Optimization)
+    if (!partner_in_cxl_cache && bytes_to_demote == PAGE_SIZE_BYTES && is_dirty_in_ddr) should_demote_to_cxl = true;
 
-    if (partner_in_cxl_cache) {
-        if (is_dirty_in_ddr) {
-            check_and_make_space_in_cxl(page_id, bytes_to_demote);
-            for (int i : ddr_slice_indices) {
-                page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
-            }
-            cxl_dram_cache_used_bytes += bytes_to_demote;
-            cxl_set_used_bytes[page_id % num_cxl_cache_sets] += bytes_to_demote;
-            periodic_stats.total_latency += (double)bytes_to_demote / CACHE_LINE_SIZE * (HOST_DDR_READ_LATENCY + CXL_DRAM_WRITE_LATENCY);
-            
-            // Fix: If the page was evicted from CXL during check_and_make_space_in_cxl,
-            // we must add it back to the LRU.
-            if (cxl_dram_cache_map.find(page_id) == cxl_dram_cache_map.end()) { // partner_in_cxl_cache表明page_id部分页面在cxl cache，弹药确保没被驱逐
-                add_to_lru_back(page_id, page_id % num_cxl_cache_sets, false);
-            }
-        } else {
-            for (int i : ddr_slice_indices) {
-                page_meta.placement_map[i] = MemoryTier::CXL_NAND;
-            }
-        }    
+    // Condition 3: Partial Page Dirty Demotion (Optimization)
+    if (!partner_in_cxl_cache && bytes_to_demote < PAGE_SIZE_BYTES && is_dirty_in_ddr) should_demote_to_cxl = true;
+
+    if (should_demote_to_cxl) {
+         // Try to make space in CXL Set
+         make_space_for_cxl_insertion(calculate_set_index(page_id, num_cxl_cache_sets), bytes_to_demote, protected_page_id);
+         
+         // Insert to CXL Set
+         for (int i : ddr_slice_indices) {
+             page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
+         }
+         cxl_dram_cache_used_bytes += bytes_to_demote;
+         size_t cxl_idx = calculate_set_index(page_id, num_cxl_cache_sets);
+         cxl_set_used_bytes[cxl_idx] += bytes_to_demote;
+         
+         if (cxl_dram_cache_map.find(page_id) == cxl_dram_cache_map.end()) { 
+             add_to_lru_back(page_id, cxl_idx, false);
+         }
+         periodic_stats.total_latency += (double)bytes_to_demote / CACHE_LINE_SIZE * (HOST_DDR_READ_LATENCY + CXL_DRAM_WRITE_LATENCY);
+
     } else {
-        bool is_full_page_in_ddr = (bytes_to_demote == PAGE_SIZE_BYTES);
-
-        if (is_full_page_in_ddr && is_dirty_in_ddr) {
-            check_and_make_space_in_cxl(page_id, bytes_to_demote);
-            for (int i : ddr_slice_indices) {
-                page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
-            }
-            cxl_dram_cache_used_bytes += bytes_to_demote;
-            cxl_set_used_bytes[page_id % num_cxl_cache_sets] += bytes_to_demote;
-            periodic_stats.total_latency += (double)bytes_to_demote / CACHE_LINE_SIZE * (HOST_DDR_READ_LATENCY + CXL_DRAM_WRITE_LATENCY);
-            add_to_lru_back(page_id, page_id % num_cxl_cache_sets, false);
-        } else { 
-            if (!is_dirty_in_ddr) {
-                for (int i : ddr_slice_indices) {
-                    page_meta.placement_map[i] = MemoryTier::CXL_NAND;
-                }
-            } else {
-                check_and_make_space_in_cxl(page_id, bytes_to_demote);
-                for (int i : ddr_slice_indices) {
-                    page_meta.placement_map[i] = MemoryTier::CXL_DRAM_CACHE;
-                }
-                cxl_dram_cache_used_bytes += bytes_to_demote;
-                cxl_set_used_bytes[page_id % num_cxl_cache_sets] += bytes_to_demote;
-                periodic_stats.total_latency += (double)bytes_to_demote / CACHE_LINE_SIZE * (HOST_DDR_READ_LATENCY + CXL_DRAM_WRITE_LATENCY);
-                add_to_lru_back(page_id, page_id % num_cxl_cache_sets, false);
-            }
+        // Evict to NAND
+        // Condition4: Partner already in CXL and we have clean data (Merge)
+        // Condition5: Full Page Clean demotion;
+        // Condition6: Partial Page Clean demotion;
+        for (int i : ddr_slice_indices) {
+            page_meta.placement_map[i] = MemoryTier::CXL_NAND;
+             if (page_meta.dirty_slice_map[i]) {
+                std::cerr << "Debug: Dirty slice demoted to NAND" << std::endl;
+                //  if (is_dirty_in_ddr) { 
+                //      periodic_stats.nand_writes++;
+                //      periodic_stats.total_latency += CXL_NAND_WRITE_LATENCY;
+                //  }
+                //  page_meta.dirty_slice_map.reset(); 
+             }
         }
     }
     
@@ -660,6 +631,43 @@ void MemoryManager::demote_page_from_ddr(uint64_t page_id, uint64_t protected_pa
 
     periodic_stats.demotion_bytes += bytes_to_demote;
     update_lru_on_eviction(page_id, set_index, true);
+}
+
+
+// Helper to make space in DDR Set, used by promote_slice
+bool MemoryManager::make_space_for_ddr_insertion(uint64_t set_index, uint64_t bytes_needed, uint64_t protected_page_id) {
+    // 1. Evict from DDR Victim First (Global Check)
+    while (host_ddr_used_bytes + ddr_victim_used_bytes + bytes_needed > HOST_DDR_SIZE_BYTES) {
+        if (!ddr_victim_lru.empty()) {
+            evict_from_ddr_victim(protected_page_id); 
+        } else {
+            break;
+        }
+    }
+
+    // 2. Demote from DDR Set
+    while (ddr_set_used_bytes[set_index] + bytes_needed > ddr_bytes_per_set) {
+        uint64_t victim_page_id = find_victim_in_set_cflru(set_index, ddr_lru_sets);
+        
+        if (victim_page_id == -1) {
+            std::cerr << "FATAL ERROR: DDR Set " << set_index << " full but no victim found." << std::endl;
+            exit(1);
+        }
+
+        // Logic similar to promote_slice: Try Move to Victim, Else Demote.
+        bool global_ok = (host_ddr_used_bytes + ddr_victim_used_bytes + bytes_needed <= HOST_DDR_SIZE_BYTES);
+        
+        if (global_ok) {
+             move_existing_slices_to_victim(victim_page_id, true);
+            //  if (victim_page_id == protected_page_id) {
+            //      // Don't need Conflict check
+            //  }
+        } else {
+             // Global Full. Demote victim (DDR -> CXL/NAND).
+             demote_page_from_ddr(victim_page_id, protected_page_id);
+        }
+    }
+    return true;
 }
 
 void MemoryManager::update_dirty_page_stats() {
@@ -685,35 +693,42 @@ void MemoryManager::update_dirty_page_stats() {
     periodic_stats.total_dirty_pages = dirty_pages.size();
 }
 
+// Caller (make_space_for_cxl_insertion) is responsible for trying to move to Victim Cache first.
 void MemoryManager::evict_page_from_cxl_cache(uint64_t page_id) {
-    size_t set_index = page_id % num_cxl_cache_sets;
-    if (cxl_dram_cache_map.find(page_id) == cxl_dram_cache_map.end()) return;
-
     auto& page_meta = page_table.at(page_id);
-    DirtyLocation dirty_loc = page_meta.get_dirty_location();
+    size_t set_index = calculate_set_index(page_id, num_cxl_cache_sets);
+    
+    // Remove from Set LRU
+    std::list<uint64_t>& lru_list = cxl_dram_cache_lru_sets[set_index];
+    if (cxl_dram_cache_map.find(page_id) != cxl_dram_cache_map.end()) {
+        lru_list.erase(cxl_dram_cache_map[page_id]);
+        cxl_dram_cache_map.erase(page_id);
+    }
 
-    uint64_t freed_bytes_from_cxl = 0;
+    uint64_t bytes_removed = 0;
+    
     for (int i = 0; i < CACHE_LINES_PER_PAGE; ++i) {
         if (page_meta.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) {
             page_meta.placement_map[i] = MemoryTier::CXL_NAND;
-            freed_bytes_from_cxl += CACHE_LINE_SIZE;
+            bytes_removed += CACHE_LINE_SIZE;
+            
+            if (page_meta.dirty_slice_map[i]) {
+                periodic_stats.nand_writes++;
+                periodic_stats.total_latency += CXL_NAND_WRITE_LATENCY;
+                page_meta.dirty_slice_map.reset();
+            }
         }
     }
 
-    if (freed_bytes_from_cxl > 0) {
-        if (dirty_loc == DirtyLocation::CXL_ONLY || dirty_loc == DirtyLocation::DDR_AND_CXL) {
-            periodic_stats.nand_writes++;
-            periodic_stats.total_latency += CXL_NAND_WRITE_LATENCY;
-            page_meta.dirty_slice_map.reset(); 
-        } 
-        cxl_dram_cache_used_bytes -= freed_bytes_from_cxl;
-        if (cxl_set_used_bytes[set_index] >= freed_bytes_from_cxl) {
-            cxl_set_used_bytes[set_index] -= freed_bytes_from_cxl;
+    if (bytes_removed > 0) {
+        cxl_dram_cache_used_bytes -= bytes_removed;
+        if (cxl_set_used_bytes[set_index] >= bytes_removed) {
+            cxl_set_used_bytes[set_index] -= bytes_removed;
         } else {
             cxl_set_used_bytes[set_index] = 0;
         }
-    } 
-    update_lru_on_eviction(page_id, set_index, false);
+        update_lru_on_eviction(page_id, set_index, false); 
+    }
 }
 
 void MemoryManager::update_lru_on_access(uint64_t page_id, size_t set_index, bool is_ddr) {
@@ -737,7 +752,7 @@ void MemoryManager::update_lru_on_eviction(uint64_t page_id, size_t set_index, b
     }
 }
 
-uint64_t MemoryManager::find_victim_in_set_cflru(size_t set_index, const std::vector<std::list<uint64_t>>& lru_sets, uint64_t protected_page_id) {
+uint64_t MemoryManager::find_victim_in_set_cflru(size_t set_index, const std::vector<std::list<uint64_t>>& lru_sets, uint64_t protected_page_id /*= -1*/) {
     const auto& target_lru = lru_sets[set_index];
     if(target_lru.empty()) return -1;
 
@@ -754,19 +769,6 @@ uint64_t MemoryManager::find_victim_in_set_cflru(size_t set_index, const std::ve
              if (!dirty_in_tier && pid != protected_page_id) return pid;
         }
     }
-    
-    // Fallback: if all clean pages are protected (unlikely) or no clean pages found, pick from tail
-    // But must ensure we don't pick the protected page
-    // if (target_lru.back() == protected_page_id) {
-    //     // Try to find a non-protected victim from the back
-    //     for (auto it = target_lru.rbegin(); it != target_lru.rend(); ++it) {
-    //         if (*it != protected_page_id) return *it;
-    //     }
-    //     return -1; // Should not happen if set size > 1
-    // }
-    // if (target_lru.back() == protected_page_id) {
-    //     std::cerr << "Debug: Protected page is the last page in the set. This should not happen.\n";
-    // }
     
     return target_lru.back();
 }
@@ -808,10 +810,10 @@ void MemoryManager::print_final_stats() {
     std::cout << "  - CXL Cache Dirty Pages: " << periodic_stats.cxl_dirty_pages << "\n";
     std::cout << "  - Total Dirty Pages: " << periodic_stats.total_dirty_pages << "\n";
     std::cout << "[Host <-> CXL-SSD Interaction]\n";
-    std::cout << "  - Host DRAM Usage: " << host_ddr_used_bytes / (1024.0*1024.0) << " MB ("
-              << (HOST_DDR_SIZE_BYTES > 0 ? host_ddr_used_bytes * 100.0 / HOST_DDR_SIZE_BYTES : 0.0) << "%)\n";
-    std::cout << "  - CXL DRAM Cache Usage: " << cxl_dram_cache_used_bytes / (1024.0*1024.0) << " MB ("
-              << (CXL_DRAM_CACHE_SIZE_BYTES > 0 ? cxl_dram_cache_used_bytes * 100.0 / CXL_DRAM_CACHE_SIZE_BYTES : 0.0) << "%)\n";
+    std::cout << "  - Host DRAM Usage: " << (host_ddr_used_bytes + ddr_victim_used_bytes) / (1024.0*1024.0) << " MB ("
+              << (HOST_DDR_SIZE_BYTES > 0 ? (host_ddr_used_bytes + ddr_victim_used_bytes) * 100.0 / HOST_DDR_SIZE_BYTES : 0.0) << "%)\n";
+    std::cout << "  - CXL DRAM Cache Usage: " << (cxl_dram_cache_used_bytes + cxl_victim_used_bytes) / (1024.0*1024.0) << " MB ("
+              << (CXL_DRAM_CACHE_SIZE_BYTES > 0 ? (cxl_dram_cache_used_bytes + cxl_victim_used_bytes) * 100.0 / CXL_DRAM_CACHE_SIZE_BYTES : 0.0) << "%)\n";
     std::cout << "  - Slice Promotion Volume: " << total_stats.promotion_bytes / 1024.0 << " KB\n";
     std::cout << "  - Slice Demotion Volume: " << total_stats.demotion_bytes / 1024.0 << " KB\n";
     std::cout << "[Sparsity & Migration Analysis]\n";
@@ -820,4 +822,373 @@ void MemoryManager::print_final_stats() {
     std::cout << "  - Missed Cache Lines (NAND Reads): " << total_stats.nand_reads << " (" << missed_lines_ratio << "% of accessed pages' total lines)\n";
     std::cout << "  - Promoted Cache Lines: " << total_stats.cache_lines_promoted << " (" << promoted_lines_ratio << "% of accessed pages' total lines)\n";
     std::cout << "------------------------------------------\n" << std::endl;
+
+    // Output cache line access statistics for all periods
+    hw_profiler.print_all_cache_line_statistics();
+
+    // std::cout << "\n[Threshold Update Cycle Statistics (Aggregated every 10 cycles)]\n";
+    // for (size_t i = 0; i < threshold_update_history.size(); i += 10) {
+    //     size_t end_idx = std::min(i + 10, threshold_update_history.size());
+        
+    //     uint64_t start_time = threshold_update_history[i].timestamp;
+    //     uint64_t end_time = threshold_update_history[end_idx - 1].timestamp;
+
+    //     // Aggregate raw counts first
+    //     std::map<uint32_t, uint64_t> raw_agg_freq_page_counts;
+    //     std::map<size_t, uint64_t> agg_lines_page_counts;
+
+    //     for (size_t j = i; j < end_idx; ++j) {
+    //         const auto& stats = threshold_update_history[j];
+    //         for (const auto& kv : stats.freq_page_counts) {
+    //             raw_agg_freq_page_counts[kv.first] += kv.second;
+    //         }
+    //         for (const auto& kv : stats.lines_page_counts) {
+    //             agg_lines_page_counts[kv.first] += kv.second;
+    //         }
+    //     }
+
+    //     // Processing Frequency Bins [0, 200], (200, 400], ...
+    //     // Using string keys for Python dict output
+    //     std::map<int, uint64_t> binned_freq_counts; 
+    //     // We want to ensure all bins up to the max frequency are present or just sparsely?
+    //     // User asked for "按照freq分别在[0, 200], (200, 400]...区间进行累计" and "python字典输出格式"
+    //     // Let's determine the max frequency to know how many bins we might need, or just adding to map.
+        
+    //     for (const auto& kv : raw_agg_freq_page_counts) {
+    //         uint32_t freq = kv.first;
+    //         uint64_t count = kv.second;
+            
+    //         int bin_index = (freq > 0) ? ((freq - 1) / 200) : 0;
+    //         if (freq == 0) bin_index = 0; // 0 belongs to 0-200. Actually (freq - 1) / 200 for 200 is 0. 
+    //         // wait, [0, 200] -> bin 0. (200, 400] -> bin 1.
+    //         // if freq=0, bin=0. freq=200, (199)/200 = 0. Correct.
+    //         // freq=201, (200)/200 = 1. Correct.
+    //         // freq=400, (399)/200 = 1. Correct.
+            
+    //         binned_freq_counts[bin_index] += count;
+    //     }
+
+    //     std::cout << "Cycle Timestamp Range: " << start_time << " - " << end_time << "\n";
+        
+    //     std::cout << "  Frequency -> Page Count (Python Dict):\n";
+    //     std::cout << "{";
+    //     bool first = true;
+    //     // Iterate through bins in order
+    //     if (!binned_freq_counts.empty()) {
+    //         int max_bin = binned_freq_counts.rbegin()->first;
+    //         for (int k = 0; k <= max_bin; ++k) {
+    //             if (binned_freq_counts.find(k) != binned_freq_counts.end()) {
+    //                 if (!first) std::cout << ", ";
+    //                 int range_start = k * 200;
+    //                 int range_end = (k + 1) * 200;
+    //                 // Format key as string range "start-end" or tuple? String is safer for keys.
+    //                 // User example: "[0, 200], (200, 400]"
+    //                 if (k == 0) std::cout << "'[0, 200]': " << binned_freq_counts[k];
+    //                 else std::cout << "'(" << range_start << ", " << range_end << "]': " << binned_freq_counts[k];
+    //                 first = false;
+    //             }
+    //         }
+    //     }
+    //     std::cout << "}\n";
+
+    //     std::cout << "  Hot Cache Lines (out of " << CACHE_LINES_PER_PAGE << ") -> Page Count (Python Dict):\n";
+    //     std::cout << "{";
+    //     first = true;
+    //     for (const auto& kv : agg_lines_page_counts) {
+    //          if (!first) std::cout << ", ";
+    //          std::cout << kv.first << ": " << kv.second;
+    //          first = false;
+    //     }
+    //     std::cout << "}\n";
+    //     std::cout << "------------------------------------------\n";
+    // }
+}
+
+// --- Victim Cache Helpers ---
+
+void MemoryManager::insert_into_ddr_victim(uint64_t page_id, int slice_index) {
+    if (ddr_victim_cache[page_id].count(slice_index)) return;
+
+    ddr_victim_cache[page_id].insert(slice_index);
+    if (ddr_victim_lru_map.find(page_id) == ddr_victim_lru_map.end()) {
+        ddr_victim_lru.push_front(page_id);
+        ddr_victim_lru_map[page_id] = ddr_victim_lru.begin();
+    }
+    ddr_victim_used_bytes += CACHE_LINE_SIZE;
+    
+    if (page_table.count(page_id)) {
+        page_table.at(page_id).placement_map[slice_index] = MemoryTier::HOST_DDR_VICTIM;
+    }
+}
+
+void MemoryManager::insert_into_cxl_victim(uint64_t page_id, int slice_index) {
+    if (cxl_victim_cache[page_id].count(slice_index)) return;
+
+    cxl_victim_cache[page_id].insert(slice_index);
+    if (cxl_victim_lru_map.find(page_id) == cxl_victim_lru_map.end()) {
+        cxl_victim_lru.push_front(page_id);
+        cxl_victim_lru_map[page_id] = cxl_victim_lru.begin();
+    }
+    cxl_victim_used_bytes += CACHE_LINE_SIZE;
+
+    if (page_table.count(page_id)) {
+        page_table.at(page_id).placement_map[slice_index] = MemoryTier::CXL_CACHE_VICTIM;
+    }
+}
+
+void MemoryManager::evict_from_ddr_victim(uint64_t protected_page_id) {
+    if (ddr_victim_lru.empty()) return;
+
+    uint64_t page_id = ddr_victim_lru.back();
+    auto& slices = ddr_victim_cache[page_id];
+
+    // Create a copy of slices
+    std::vector<int> slices_to_evict(slices.begin(), slices.end());
+    
+    // Check for dirty slices
+    bool has_dirty_slices = false;
+    if (page_table.count(page_id)) {
+        auto& page_meta = page_table.at(page_id);
+        for (int slice_index : slices_to_evict) {
+            if (page_meta.dirty_slice_map[slice_index]) {
+                has_dirty_slices = true;
+                break;
+            }
+        }
+    }
+
+    if (has_dirty_slices) {
+        // Optimization: If we have dirty slices, move to CXL to avoid NAND write latency
+        uint64_t total_cxl_bytes_needed = slices_to_evict.size() * CACHE_LINE_SIZE;
+        size_t cxl_set_index = calculate_set_index(page_id, num_cxl_cache_sets);
+        
+        // REQUIREMENT (3): Use evict_from_ddr_victim ... degrade to CXL cache corresponding set or NAND
+        // Strategy: Try to Insert to CXL Set, making space if needed using smart eviction.
+        bool success = make_space_for_cxl_insertion(cxl_set_index, total_cxl_bytes_needed, protected_page_id);
+    
+        if (success && page_table.count(page_id)) {
+             auto& page_meta = page_table.at(page_id);
+             
+             // Insert to CXL Set
+             for (int slice_index : slices_to_evict) {
+                 page_meta.placement_map[slice_index] = MemoryTier::CXL_DRAM_CACHE;
+                 // Note: Dirty bits remain set (we are moving dirty data to another volatile cache)
+
+                 // Bug Fix: Cache lines demoted from ddr_victim need to be added to recently_demoted_cache_lines
+                 uint64_t cache_line_id = page_id * CACHE_LINES_PER_PAGE + slice_index;
+                 recently_demoted_cache_lines.insert(cache_line_id);
+             }
+             cxl_set_used_bytes[cxl_set_index] += total_cxl_bytes_needed;
+             cxl_dram_cache_used_bytes += total_cxl_bytes_needed;
+             update_lru_on_access(page_id, cxl_set_index, false);
+        } else {
+             // Fallback to NAND (Dirty Write Cost) because CXL was full/failed
+             std::cerr << "Fatal Error: Failed to make space for CXL insertion. Evicting to NAND." << std::endl;
+             exit(1);
+            //  if (page_table.count(page_id)) {
+            //      auto& page_meta = page_table.at(page_id);
+            //      for (int slice_index : slices_to_evict) {
+            //          page_meta.placement_map[slice_index] = MemoryTier::CXL_NAND;
+            //          if (page_meta.dirty_slice_map[slice_index]) {
+            //              periodic_stats.nand_writes++;
+            //              periodic_stats.total_latency += CXL_NAND_WRITE_LATENCY;
+            //              page_meta.dirty_slice_map.reset(); 
+            //          }
+            //      }
+            //  }
+        }
+    } else {
+        // Optimization: Accesses are Clean. Evict to NAND with NO latency overhead (Logic Write Back).
+         if (page_table.count(page_id)) {
+             auto& page_meta = page_table.at(page_id);
+             for (int slice_index : slices_to_evict) {
+                 page_meta.placement_map[slice_index] = MemoryTier::CXL_NAND;
+                 // No stats update for clean eviction
+             }
+         }
+    }
+    
+    // Clear page from Victim Cache structures
+    periodic_stats.demotion_bytes += slices.size() * CACHE_LINE_SIZE;
+    ddr_victim_used_bytes -= slices.size() * CACHE_LINE_SIZE;
+    ddr_victim_cache.erase(page_id);
+    ddr_victim_lru.pop_back();
+    ddr_victim_lru_map.erase(page_id);
+}
+
+void MemoryManager::evict_from_cxl_victim(uint64_t protected_page_id) {
+    if (cxl_victim_lru.empty()) return;
+
+    // Find a victim that is NOT the protected_page_id
+    uint64_t page_id = -1;
+    auto it = cxl_victim_lru.rbegin();
+    while (it != cxl_victim_lru.rend()) {
+        if (*it != protected_page_id) {
+            page_id = *it;
+            break;
+        }
+        ++it;
+    }
+
+    if (page_id == -1) {
+        std::cerr << "Debug: No victim found for protected page " << protected_page_id << std::endl;
+        // Can only evict protected_page_id
+        page_id = cxl_victim_lru.back();
+        it = cxl_victim_lru.rbegin();
+    }
+
+    auto& slices = cxl_victim_cache[page_id];
+    std::vector<int> slices_to_evict(slices.begin(), slices.end());
+
+    for (int slice_index : slices_to_evict) {
+        if (page_table.count(page_id)) {
+            auto& page_meta = page_table.at(page_id);
+            page_meta.placement_map[slice_index] = MemoryTier::CXL_NAND;
+            if (page_meta.dirty_slice_map[slice_index]) {
+                periodic_stats.nand_writes++;
+                periodic_stats.total_latency += CXL_NAND_WRITE_LATENCY;
+                page_meta.dirty_slice_map.reset();
+            }
+        }
+    }
+    
+    cxl_victim_used_bytes -= slices.size() * CACHE_LINE_SIZE;
+    cxl_victim_cache.erase(page_id);
+    // Remove specific page from LRU (it might not be the back one if we skipped)
+    // Convert reverse_iterator to iterator for erase: (it.base() - 1)
+    cxl_victim_lru.erase(std::next(it).base()); 
+    cxl_victim_lru_map.erase(page_id);
+}
+
+void MemoryManager::remove_from_victim(uint64_t page_id, int slice_index, bool is_ddr) {
+    auto& victim_cache = is_ddr ? ddr_victim_cache : cxl_victim_cache;
+    auto& victim_lru = is_ddr ? ddr_victim_lru : cxl_victim_lru;
+    auto& victim_lru_map = is_ddr ? ddr_victim_lru_map : cxl_victim_lru_map;
+    auto& used_bytes = is_ddr ? ddr_victim_used_bytes : cxl_victim_used_bytes;
+
+    if (victim_cache.count(page_id) && victim_cache[page_id].count(slice_index)) {
+        victim_cache[page_id].erase(slice_index);
+        used_bytes -= CACHE_LINE_SIZE;
+        
+        if (victim_cache[page_id].empty()) {
+            victim_cache.erase(page_id);
+            if (victim_lru_map.count(page_id)) {
+                victim_lru.erase(victim_lru_map[page_id]);
+                victim_lru_map.erase(page_id);
+            }
+        }
+    }
+}
+
+void MemoryManager::resurrect_from_victim(uint64_t page_id, int slice_index, bool is_ddr) {
+    // REQUIREMENT (1): Resurrect ALL slices of the page from the victim cache.
+    auto& victim_cache = is_ddr ? ddr_victim_cache : cxl_victim_cache;
+    if (victim_cache.find(page_id) == victim_cache.end()) return;
+
+    // Get all slices currently in the victim cache
+    auto& slices = victim_cache[page_id];
+    std::vector<int> slices_to_resurrect(slices.begin(), slices.end());
+
+    size_t set_index = calculate_set_index(page_id, is_ddr ? num_ddr_sets : num_cxl_cache_sets);
+    auto& set_used_bytes = is_ddr ? ddr_set_used_bytes : cxl_set_used_bytes;
+    auto& bytes_per_set = is_ddr ? ddr_bytes_per_set : cxl_bytes_per_set;
+    auto& lru_sets = is_ddr ? ddr_lru_sets : cxl_dram_cache_lru_sets;
+
+    uint64_t bytes_needed = slices_to_resurrect.size() * CACHE_LINE_SIZE;
+    
+    // Ensure space for ALL slices
+    // Note: We might be moving multiple slices. 
+    // If the set is nearly full, we might need to evict multiple victims.
+    
+    // Safety check loop
+    while (set_used_bytes[set_index] + bytes_needed > bytes_per_set) {
+         uint64_t victim_page_id = find_victim_in_set_cflru(set_index, lru_sets);
+         if (victim_page_id == -1) {
+             // Should not happen unless set is locked? Forced exit.
+             std::cerr << "FATAL ERROR: Set full during resurrection, no victim." << std::endl;
+             exit(1);
+         }
+         
+         // Move victim to Victim Cache (Swap logic) or Evict
+         // Ideally use move_existing_slices_to_victim which handles the "Swap" to victim cache
+         move_existing_slices_to_victim(victim_page_id, is_ddr);
+         
+         // If we moved the victim to victim cache, space is freed in Set.
+         // Loop continues to check if we have enough space for ALL slices.
+    }
+
+    // Now we have space. Move slices from Victim to Set.
+    for (int idx : slices_to_resurrect) {
+        remove_from_victim(page_id, idx, is_ddr);
+        
+        if (page_table.count(page_id)) {
+            page_table.at(page_id).placement_map[idx] = is_ddr ? MemoryTier::HOST_DDR : MemoryTier::CXL_DRAM_CACHE;
+        }
+        
+        if (is_ddr) {
+            host_ddr_used_bytes += CACHE_LINE_SIZE;
+            ddr_set_used_bytes[set_index] += CACHE_LINE_SIZE;
+        } else {
+            cxl_dram_cache_used_bytes += CACHE_LINE_SIZE;
+            cxl_set_used_bytes[set_index] += CACHE_LINE_SIZE;
+        }
+    }
+    
+    update_lru_on_access(page_id, set_index, is_ddr);
+}
+void MemoryManager::move_existing_slices_to_victim(uint64_t pid, bool is_ddr) {
+    if (page_table.find(pid) == page_table.end()) return;
+    auto& pm = page_table.at(pid);
+    size_t set_idx = calculate_set_index(pid, is_ddr ? num_ddr_sets : num_cxl_cache_sets);
+    
+    // Add to Victim LRU (Page Level) if not present
+    auto& victim_lru = is_ddr ? ddr_victim_lru : cxl_victim_lru;
+    auto& victim_lru_map = is_ddr ? ddr_victim_lru_map : cxl_victim_lru_map;
+    
+    if (victim_lru_map.find(pid) == victim_lru_map.end()) {
+        victim_lru.push_front(pid);
+        victim_lru_map[pid] = victim_lru.begin();
+    }
+
+    auto& victim_cache = is_ddr ? ddr_victim_cache : cxl_victim_cache;
+    auto& victim_used = is_ddr ? ddr_victim_used_bytes : cxl_victim_used_bytes;
+    auto& set_used = is_ddr ? ddr_set_used_bytes : cxl_set_used_bytes;
+    uint64_t& host_used = is_ddr ? host_ddr_used_bytes : cxl_dram_cache_used_bytes;
+
+    // Merged Loop: Identify and Move Slices
+    for (int i = 0; i < CACHE_LINES_PER_PAGE; ++i) {
+        bool move = false;
+        if (is_ddr) {
+            if (pm.placement_map[i] == MemoryTier::HOST_DDR) move = true;
+        } else {
+            if (pm.placement_map[i] == MemoryTier::CXL_DRAM_CACHE) move = true;
+        }
+
+        if (move) {
+            if (victim_cache[pid].insert(i).second) { // set::insert returns std::pair<iterator, bool>
+                 victim_used += CACHE_LINE_SIZE;
+            }
+            if (is_ddr) pm.placement_map[i] = MemoryTier::HOST_DDR_VICTIM;
+            else pm.placement_map[i] = MemoryTier::CXL_CACHE_VICTIM;
+
+            host_used -= CACHE_LINE_SIZE;
+            if (set_used[set_idx] >= CACHE_LINE_SIZE) set_used[set_idx] -= CACHE_LINE_SIZE;
+            else set_used[set_idx] = 0;
+        }
+    }
+
+    // CRITICAL FIX: Remove from Set LRU to prevent infinite loops (Ghost Victims)
+    if (is_ddr) {
+        if (ddr_map.find(pid) != ddr_map.end()) {
+            auto it = ddr_map[pid];
+            ddr_lru_sets[set_idx].erase(it);
+            ddr_map.erase(pid);
+        }
+    } else {
+        if (cxl_dram_cache_map.find(pid) != cxl_dram_cache_map.end()) {
+            auto it = cxl_dram_cache_map[pid];
+            cxl_dram_cache_lru_sets[set_idx].erase(it);
+            cxl_dram_cache_map.erase(pid);
+        }
+    }
 }

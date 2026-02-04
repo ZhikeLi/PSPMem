@@ -75,6 +75,38 @@ public:
         }
     }
 
+    // Remove specified element from heap based on value (page_id)
+    bool pop(const Value& value) {
+        // Check if element exists
+        if (pos_map.find(value) == pos_map.end()) {
+            return false;  // Element does not exist
+        }
+        
+        size_t index = pos_map[value];
+        pos_map.erase(value);
+        
+        // Remove directly if it's the last element
+        if (index == heap.size() - 1) {
+            heap.pop_back();
+            return true;
+        }
+        
+        // Replace with the last element
+        Key old_key = heap[index].key;
+        heap[index] = heap.back();
+        pos_map[heap[index].value] = index;
+        heap.pop_back();
+        
+        // Adjust up or down based on the new key value
+        if (heap[index].key < old_key) {
+            sift_up(index);
+        } else {
+            sift_down(index);
+        }
+        
+        return true;
+    }
+
     void push(const Node& node) {
         heap.push_back(node);
         size_t index = heap.size() - 1;

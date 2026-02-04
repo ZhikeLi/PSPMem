@@ -1,0 +1,110 @@
+dell@dell-Precision-7920-Tower:~/sdb/lzk/traces$ python trace_analysis.py bert_p.trace
+Reading trace file: bert_p.trace
+Successfully read 40,671,754 access records
+
+=== Read/Write Ratio Analysis ===
+Read operations: 29,867,085 (73.43%)
+Write operations: 10,804,669 (26.57%)
+
+=== Address Space Analysis ===
+Min address: 6,075,851,200 (5.66 GB)
+Max address: 95,555,419,520 (88.99 GB)
+Address range: 89,479,568,320 (83.33 GB)
+Unique addresses: 6,118,050
+
+=== Page Access Analysis ===
+Unique pages: 122,492
+Total accesses: 40,671,754
+Average accesses per page: 332.04
+
+Generating visualization figures...
+Figure generated: motivation_analysis.pdf
+Statistics figure generated: trace_statistics.pdf
+dell@dell-Precision-7920-Tower:~/sdb/lzk/traces$ python trace_analysis.py splash_radiosity_p.trace 
+Reading trace file: splash_radiosity_p.trace
+Successfully read 60,714,660 access records
+
+=== Read/Write Ratio Analysis ===
+Read operations: 51,388,997 (84.64%)
+Write operations: 9,325,663 (15.36%)
+
+=== Address Space Analysis ===
+Min address: 4,371,546,432 (4.07 GB)
+Max address: 35,605,574,016 (33.16 GB)
+Address range: 31,234,027,584 (29.09 GB)
+Unique addresses: 9,553,972
+
+=== Page Access Analysis ===
+Unique pages: 407,154
+Total accesses: 60,714,660
+Average accesses per page: 149.12
+
+Generating visualization figures...
+Figure generated: motivation_analysis.pdf
+Statistics figure generated: trace_statistics.pdf
+dell@dell-Precision-7920-Tower:~/sdb/lzk/traces$ python trace_analysis.py xz_p.trace 
+Reading trace file: xz_p.trace
+Successfully read 70,605,740 access records
+
+=== Read/Write Ratio Analysis ===
+Read operations: 39,786,488 (56.35%)
+Write operations: 30,819,252 (43.65%)
+
+=== Address Space Analysis ===
+Min address: 2,118,189,632 (1.97 GB)
+Max address: 36,498,992,128 (33.99 GB)
+Address range: 34,380,802,496 (32.02 GB)
+Unique addresses: 6,825,203
+
+=== Page Access Analysis ===
+Unique pages: 222,995
+Total accesses: 70,605,740
+Average accesses per page: 316.62
+
+Generating visualization figures...
+Figure generated: motivation_analysis.pdf
+Statistics figure generated: trace_statistics.pdf
+dell@dell-Precision-7920-Tower:~/sdb/lzk/traces$ python trace_analysis.py ycsb_f_p.trace 
+Reading trace file: ycsb_f_p.trace
+Successfully read 109,813,266 access records
+
+=== Read/Write Ratio Analysis ===
+Read operations: 72,787,164 (66.28%)
+Write operations: 37,026,102 (33.72%)
+
+=== Address Space Analysis ===
+Min address: 14,688,460,800 (13.68 GB)
+Max address: 36,498,929,344 (33.99 GB)
+Address range: 21,810,468,544 (20.31 GB)
+Unique addresses: 29,273,868
+
+=== Page Access Analysis ===
+Unique pages: 473,325
+Total accesses: 109,813,266
+Average accesses per page: 232.00
+
+Generating visualization figures...
+Figure generated: motivation_analysis.pdf
+Statistics figure generated: trace_statistics.pdf
+dell@dell-Precision-7920-Tower:~/sdb/lzk/traces$ python trace_analysis.py gapbs_page_rank_p.trace 
+Reading trace file: gapbs_page_rank_p.trace
+Successfully read 435,317,134 access records
+
+=== Read/Write Ratio Analysis ===
+Read operations: 295,795,125 (67.95%)
+Write operations: 139,522,009 (32.05%)
+
+=== Address Space Analysis ===
+Min address: 4,580,376,576 (4.27 GB)
+Max address: 36,197,883,776 (33.71 GB)
+Address range: 31,617,507,200 (29.45 GB)
+Unique addresses: 44,695,234
+
+=== Page Access Analysis ===
+Unique pages: 965,060
+Total accesses: 435,317,134
+Average accesses per page: 451.08
+
+Generating visualization figures...
+Figure generated: motivation_analysis.pdf
+Statistics figure generated: trace_statistics.pdf

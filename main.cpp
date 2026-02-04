@@ -20,13 +20,31 @@ bool parse_line(const std::string& line, MemoryAccess& access) {
     return true;
 }
 
+// Global variables
+uint64_t HOST_DDR_SIZE_BYTES;
+uint64_t CXL_DRAM_CACHE_SIZE_BYTES;
+int CFLRU_ASSOCIATIVITY;
+
 int main(int argc, char* argv[]) {
-    if (argc != 2) {
-        std::cerr << "Usage: " << argv[0] << " <trace_file_path>" << std::endl;
+    if (argc != 5) {
+        std::cerr << "Usage: " << argv[0] << " <trace_file_path> <host_size_mb> <cxl_size_mb> <cflru_assoc>" << std::endl;
         return 1;
     }
 
     std::string trace_file = argv[1];
+    uint64_t host_size_mb = std::stoull(argv[2]);
+    uint64_t cxl_size_mb = std::stoull(argv[3]);
+    CFLRU_ASSOCIATIVITY = std::stoi(argv[4]);
+
+    HOST_DDR_SIZE_BYTES = host_size_mb * 1024 * 1024;
+    CXL_DRAM_CACHE_SIZE_BYTES = cxl_size_mb * 1024 * 1024;
+
+    std::cout << "Configuration:" << std::endl;
+    std::cout << "  Trace File: " << trace_file << std::endl;
+    std::cout << "  Host DDR Size: " << host_size_mb << " MB (" << HOST_DDR_SIZE_BYTES << " bytes)" << std::endl;
+    std::cout << "  CXL Cache Size: " << cxl_size_mb << " MB (" << CXL_DRAM_CACHE_SIZE_BYTES << " bytes)" << std::endl;
+    std::cout << "  CFLRU Associativity: " << CFLRU_ASSOCIATIVITY << std::endl;
+
     std::ifstream infile(trace_file);
     if (!infile) {
         std::cerr << "Error: Cannot open trace file " << trace_file << std::endl;
@@ -75,9 +93,12 @@ int main(int argc, char* argv[]) {
             next_profiler_epoch_time += PROFILER_EPOCH_INTERVAL_NS;
         }
 
-        if (line_count % 20000000 == 0) memory_manager.print_final_stats();
+        // if (line_count % 20000000 == 0) memory_manager.print_final_stats();
     }
-    
+    // Final update for cache line statistics to catch remaining records
+    profiler.update_cache_line_statistics(access.timestamp);
+    // Final update for hotness threshold and statistics to catch remaining records
+    memory_manager.update_hotness_threshold_and_policy(access.timestamp);
     memory_manager.print_final_stats(); 
     return 0;
 }

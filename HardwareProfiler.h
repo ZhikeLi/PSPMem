@@ -30,6 +30,20 @@ public:
     std::bitset<CACHE_LINES_PER_PAGE> get_sparsity_map(uint64_t page_id);
     
     std::unordered_map<uint64_t, std::bitset<CACHE_LINES_PER_PAGE>> sparsity_maps;
+    std::unordered_map<uint64_t, std::bitset<CACHE_LINES_PER_PAGE>> period_sparsity_maps;
+
+    // Cache line access statistics
+    void update_cache_line_statistics(uint64_t current_timestamp);
+    void print_cache_line_statistics(uint64_t current_timestamp);
+    void print_all_cache_line_statistics();  // Output statistics for all periods
+    
+    // Remove specified page from the heap
+    void pop_page_from_heap(uint64_t page_id);
+
+    // Cache line statistics data
+    std::map<size_t, uint64_t> cache_line_count_distribution;  // Number of accessed cache lines -> Number of pages
+    uint64_t last_stats_timestamp;
+    std::vector<std::map<size_t, uint64_t>> cache_line_stats_history;  // Stores statistics from all periods
 
 private:
     CountMinSketch page_hotness_tracker;

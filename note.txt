@@ -1,31 +1,26 @@
-版本PSPMem-simple_1.0.1：
-（1）修复load_page_from_nand（提升同一页面的部分切片和降级另一部分切片）、promote_slice（提升的页面切片要被demote_page_from_ddr降级到NAND，比如ca=1时容易发生）、demote_page_from_ddr（从ddr降级的切片和cxl cache中需要腾空间驱逐的切片属于同一页面）；
-（2）提高组关联算法导致的ddr和cxl cache空间利用率不足问题：load_page_from_nand和demote_page_from_ddr（允许单个set超额占用cxl cache内存空间）、promote_slice（允许单个set超额占用ddr内存空间）
-if (victim_page_id == page_id) {
-    if (host_ddr_used_bytes + bytes_to_promote <= HOST_DDR_SIZE_BYTES) {
-        if (ddr_set_used_bytes[ddr_set_index] >= bytes_to_promote) {
-            ddr_set_used_bytes[ddr_set_index] -= bytes_to_promote;
-        } else {
-            ddr_set_used_bytes[ddr_set_index] = 0;
-        }
-    }
-    break;
-}
-
-// 防止uint64_t溢出
-if (cxl_set_used_bytes[set_index] >= freed_bytes_from_cxl) {
-    cxl_set_used_bytes[set_index] -= freed_bytes_from_cxl;
-} else {
-    cxl_set_used_bytes[set_index] = 0;
-}
+版本PSPMem-simple_1.0.6：
+（1）增加了profiler.update_cache_line_statistics()，统计不同周期<热页中缓存行访问次数,对应页面数量>；
+（2）增加了hw_profiler.pop_page_from_heap()，将提升后的页面从热页堆中弹出；
+（3）Threshold不是真正的访问频率，是贡献（w+11，r+10）
+（4）增加了mq迁移限额，MIGRATION_QUOTA_BYTES_PER_SEC
+（5）修复ddr_victim中降级缓存行未统计进入pps的bug
 
 
-对比实验：
-纯页面替换迁移：（1）CMM-H; (2)CXL-flash；（3）M5；（4）neomem；（5）PSPMem
 results0
 
-实验对比图：
-(1) 内存连续使用量直方图
+(1) NeoMem: 各个负载theta范围
+bp: [46, 2839]
+gprp: [61, 23167]
+srp: [52, 1993]
+xp: [73, 1372]
+yfp: [1, 991]
+(2) PSPMem: 各个负载theta范围
+bp: [410, 8621]
+gprp: [210, 74533]
+srp: [438, 5194]
+xp: [486, 9028]
+yfp: [10, 2165]
+
 
 结论：
 (1) 对于hxcy，y越大，则cxl cache容量越大，选出的热页热度越高；
@@ -65,13 +60,6 @@ NAND写先增加（10-500-2000ms）后减小（10-1000-2000ms），ddr降级写�
 
 
 代码改进：
-
-[Host <-> CXL-SSD Interaction]
-  - Host DRAM Usage: 7.73 MB (96.67%)
-  - CXL DRAM Cache Usage: 53.90 MB (96.26%)
-内存未能全量占用
-
-main()中，最后一个未处理的周期是否需要执行迁移？
 
 执行写操作的页在NAND中时，先从NAND读到CXL Cache中，再进行合并写 √
 promote_slice、demote_page_from_ddr时，仅统计了将热切片写入ddr的延迟，未统计从cxl cache读取热切片的延迟
@@ -114,6 +102,8 @@ p%对应提升的缓存行数据量，而不是页面数据量
 
 
 代码问题：
+
+考虑find_victim_in_set_cflru返回时是protected_page_id情况
 
 任何下面类似的逻辑代码，都可能有错误
     uint64_t bytes_to_promote = 0;
