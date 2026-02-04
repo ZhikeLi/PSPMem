@@ -86,6 +86,26 @@ This script:
 - Varies CFLRU associativity settings
 - Saves results to organized output files
 
+### Flash Lifetime Calculator
+
+A utility to estimate the operational lifespan of CXL-SSD based on simulation results (NAND write counts and duration), following the methodology in USENIX ATC '23.
+
+**Building:**
+```bash
+g++ -O2 -o flashLifeCalculator flashLifeCalculator.cpp
+```
+
+**Usage:**
+```bash
+./flashLifeCalculator <start_time_ns> <end_time_ns> <total_nand_writes>
+```
+
+**Batch Calculation:**
+Use the provided script for preset workloads:
+```bash
+./run_flashLifeCalc.sh
+```
+
 ## Workloads and Trace Files
 
 ### Supported Workloads
@@ -244,6 +264,8 @@ PSPMem/
 ├── types.h                   # System constants and data structures
 ├── main.cpp                  # Entry point and trace processing
 ├── run_simulations_all.sh    # Batch simulation script
+├── flashLifeCalculator.cpp   # CXL-SSD lifetime estimation tool
+├── run_flashLifeCalc.sh      # Batch lifetime calculation script
 └── README.md                 # This file
 ```
 
