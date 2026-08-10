@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <iostream>
 
-CountMinSketch::CountMinSketch(int w, int d) : width(w), depth(d) {
+CountMinSketch::CountMinSketch(int w, int d, int bits)
+    : width(w), depth(d), counter_bits(bits),
+      saturated_updates(0),
+      total_updates(0) {
     sketch.assign(depth, std::vector<uint32_t>(width, 0));
     for (int i = 0; i < depth; ++i) {
         hash_functions.push_back([i, w](uint64_t item) {
@@ -18,18 +21,31 @@ CountMinSketch::CountMinSketch(int w, int d) : width(w), depth(d) {
 
 void CountMinSketch::increment(uint64_t item) {
     for (int i = 0; i < depth; ++i) {
-        sketch[i][hash_functions[i](item)]++;
+        add_to_counter(sketch[i][hash_functions[i](item)], 1);
     }
 }
 void CountMinSketch::increment(uint64_t item, bool is_write) {
     for (int i = 0; i < depth; ++i) {
         if (is_write){
-            sketch[i][hash_functions[i](item)] += 11; 
+            add_to_counter(sketch[i][hash_functions[i](item)], 11);
         }
         else {
-            sketch[i][hash_functions[i](item)] += 10; 
+            add_to_counter(sketch[i][hash_functions[i](item)], 10);
         }
     }
+}
+
+void CountMinSketch::add_to_counter(uint32_t& counter, uint32_t delta) {
+    if (static_cast<uint64_t>(counter) + delta > 65535ULL) {
+        saturated_updates++;
+        if (counter_bits == 16) {
+            counter = 65535U;
+            total_updates++;
+            return;
+        }
+    }
+    total_updates++;
+    counter += delta;
 }
 
 uint32_t CountMinSketch::estimate(uint64_t item) const {
@@ -46,8 +62,26 @@ void CountMinSketch::reset() {
     }
 }
 
-HardwareProfiler::HardwareProfiler()
-    : page_hotness_tracker(CMS_W, CMS_D), 
+uint64_t CountMinSketch::saturated_counter_updates() const {
+    return saturated_updates;
+}
+
+uint64_t CountMinSketch::total_counter_updates() const {
+    return total_updates;
+}
+
+bool CountMinSketch::has_pending_counter_updates() const {
+    return total_updates > 0;
+}
+
+void CountMinSketch::reset_counter_update_stats() {
+    saturated_updates = 0;
+    total_updates = 0;
+}
+
+HardwareProfiler::HardwareProfiler(const RuntimeConfig& cfg)
+    : config(cfg),
+      page_hotness_tracker(config.cms_w, config.cms_d, config.cms_counter_bits),
       top_k_heap(page_pos_map),
       last_stats_timestamp(0) {}     
 
@@ -56,9 +90,69 @@ void HardwareProfiler::process_cxl_access(const MemoryAccess& access) {
     update_top_k_heap(access.page_id);
 
     if (page_pos_map.count(access.page_id)) {
-        sparsity_maps[access.page_id][access.cache_line_offset] = 1;
+        mark_promotion_epoch_touch(access.page_id);
+        mark_slice_access(access.page_id, access.cache_line_offset);
         period_sparsity_maps[access.page_id][access.cache_line_offset] = 1;
     }
+}
+
+bool HardwareProfiler::has_bit_in_set(const std::bitset<CACHE_LINES_PER_PAGE>& bits, int set_index) const {
+    int start = set_index * config.cache_lines_per_set();
+    int end = start + config.cache_lines_per_set();
+    for (int i = start; i < end; ++i) {
+        if (bits[i]) return true;
+    }
+    return false;
+}
+
+void HardwareProfiler::clear_set_bits(std::bitset<CACHE_LINES_PER_PAGE>& bits, int set_index) const {
+    int start = set_index * config.cache_lines_per_set();
+    int end = start + config.cache_lines_per_set();
+    for (int i = start; i < end; ++i) {
+        bits[i] = 0;
+    }
+}
+
+void HardwareProfiler::mark_slice_access(uint64_t page_id, int cache_line_offset) {
+    if (config.slice_activation_touches == 1) {
+        sparsity_maps[page_id][cache_line_offset] = 1;
+        return;
+    }
+
+    int set_index = cache_line_offset / config.cache_lines_per_set();
+    auto& active = sparsity_maps[page_id];
+    if (has_bit_in_set(active, set_index)) return;
+
+    auto& pending = pending_sparsity_maps[page_id];
+    if (has_bit_in_set(pending, set_index)) {
+        clear_set_bits(pending, set_index);
+        active[cache_line_offset] = 1;
+    } else {
+        pending[cache_line_offset] = 1;
+    }
+}
+
+void HardwareProfiler::mark_promotion_epoch_touch(uint64_t page_id) {
+    if (config.promotion_confirm_epochs == 1) return;
+    cur_epoch_touched_pages.insert(page_id);
+}
+
+void HardwareProfiler::clear_promotion_confirm_state(uint64_t page_id) {
+    if (config.promotion_confirm_epochs == 1) return;
+    cur_epoch_touched_pages.erase(page_id);
+    prev_epoch_touched_pages.erase(page_id);
+}
+
+void HardwareProfiler::advance_promotion_confirm_epoch() {
+    if (config.promotion_confirm_epochs == 1) return;
+    prev_epoch_touched_pages.swap(cur_epoch_touched_pages);
+    cur_epoch_touched_pages.clear();
+}
+
+bool HardwareProfiler::is_promotion_confirmed(uint64_t page_id) const {
+    if (config.promotion_confirm_epochs == 1) return true;
+    return prev_epoch_touched_pages.count(page_id) > 0 &&
+           cur_epoch_touched_pages.count(page_id) > 0;
 }
 
 void HardwareProfiler::update_top_k_heap(uint64_t page_id) {
@@ -71,7 +165,7 @@ void HardwareProfiler::update_top_k_heap(uint64_t page_id) {
         return;
     }
 
-    if (top_k_heap.size() < TOP_K_CANDIDATE_POOL_SIZE) {
+    if (top_k_heap.size() < static_cast<size_t>(config.top_k_candidate_pool_size)) {
         top_k_heap.push({current_hotness, page_id});
         sparsity_maps[page_id];
         period_sparsity_maps[page_id];
@@ -82,23 +176,39 @@ void HardwareProfiler::update_top_k_heap(uint64_t page_id) {
         uint64_t page_to_evict = top_k_heap.top().value;
         top_k_heap.pop();
         sparsity_maps.erase(page_to_evict); 
+        pending_sparsity_maps.erase(page_to_evict);
+        clear_promotion_confirm_state(page_to_evict);
         // period_sparsity_maps.erase(page_to_evict); 
 
         top_k_heap.push({current_hotness, page_id});
         sparsity_maps[page_id]; 
+        if (config.slice_activation_touches > 1) {
+            pending_sparsity_maps[page_id];
+        }
         period_sparsity_maps[page_id]; 
     }
 }
 
-void HardwareProfiler::end_epoch() {
+void HardwareProfiler::end_epoch(uint64_t current_timestamp) {
+    if (page_hotness_tracker.has_pending_counter_updates()) {
+        cms_saturation_history.push_back({
+            current_timestamp,
+            page_hotness_tracker.saturated_counter_updates(),
+            page_hotness_tracker.total_counter_updates()
+        });
+    }
     page_hotness_tracker.reset(); 
+    page_hotness_tracker.reset_counter_update_stats();
     top_k_heap.clear();           
     sparsity_maps.clear();        
+    pending_sparsity_maps.clear();
+    cur_epoch_touched_pages.clear();
+    prev_epoch_touched_pages.clear();
 }
 
 std::vector<std::pair<uint64_t, uint32_t>> HardwareProfiler::get_top_k_hot_pages() {
-    // The underlying vector of the heap is not fully sorted; it only satisfies the heap property.
-    // If strict descending order by frequency is required, it must be explicitly sorted.
+    // 堆的底层 `vector` 数据并不是完全有序的，只满足堆性质。
+    // 如果需要严格按频率从大到小返回，必须显式排序。
     const auto& heap_data = top_k_heap.get_data();
     std::vector<std::pair<uint64_t, uint32_t>> result;
     result.reserve(heap_data.size());
@@ -116,38 +226,38 @@ std::bitset<CACHE_LINES_PER_PAGE> HardwareProfiler::get_sparsity_map(uint64_t pa
 }
 
 void HardwareProfiler::update_cache_line_statistics(uint64_t current_timestamp) {
-    // Check if the statistics period (e.g., 1 second) has been reached
+    // 检查是否达到统计周期 (1秒)
     // if (last_stats_timestamp == 0) {
     //     last_stats_timestamp = current_timestamp;
     //     return;
     // }
     
     // if (current_timestamp - last_stats_timestamp >= CACHE_LINE_STATS_INTERVAL_NS) {
-    // Clear previous statistics
+    // 清空之前的统计数据
     cache_line_count_distribution.clear();
     
-    // Iterate through all pages in period_sparsity_maps
+    // 遍历所有在 period_sparsity_maps 中的页面
     for (const auto& entry : period_sparsity_maps) {
-        // Count the number of accessed cache lines for this page
+        // 统计该页面被访问的缓存行数量
         size_t accessed_cache_lines = entry.second.count();
         
-        // Update distribution statistics
+        // 更新分布统计
         cache_line_count_distribution[accessed_cache_lines]++;
     }
     
-    // Save to history
+    // 保存到历史记录
     cache_line_stats_history.push_back(cache_line_count_distribution);
-    // Clear period_sparsity_maps for the current period
+    // 清空当前周期的 sparsity_maps
     period_sparsity_maps.clear();
     
-    // Update timestamp
+    // 更新时间戳
     last_stats_timestamp = current_timestamp;
     // }
 }
 
 
 void HardwareProfiler::print_cache_line_statistics(uint64_t current_timestamp) {
-    // This function is no longer used, kept for compatibility
+    // 这个函数现在不再使用,保留以兼容
 }
 
 void HardwareProfiler::print_all_cache_line_statistics() {
@@ -155,21 +265,21 @@ void HardwareProfiler::print_all_cache_line_statistics() {
         return;
     }
     
-    std::cout << "\n========== Cache line access statistics for all periods (Excel format) ==========\n";
+    std::cout << "\n========== 所有周期的缓存行访问统计 (Excel格式) ==========\n";
     
-    // Output header: Period\t0\t1\t2\t...\t64
+    // 输出表头: Period\t0\t1\t2\t...\t64
     std::cout << "Period";
     for (size_t i = 0; i <= CACHE_LINES_PER_PAGE; ++i) {
         std::cout << "\t" << i;
     }
     std::cout << "\n";
     
-    // Output data for each period
+    // 输出每个周期的数据
     for (size_t period = 0; period < cache_line_stats_history.size(); ++period) {
         const auto& stats = cache_line_stats_history[period];
-        std::cout << (period + 1);  // Period starts from 1
+        std::cout << (period + 1);  // Period 从 1 开始
         
-        // Output number of pages for each cache line count from 0 to 64
+        // 输出 0-64 每个缓存行数量对应的页面数
         for (size_t i = 0; i <= CACHE_LINES_PER_PAGE; ++i) {
             std::cout << "\t";
             if (stats.count(i) > 0) {
@@ -185,10 +295,16 @@ void HardwareProfiler::print_all_cache_line_statistics() {
 }
 
 void HardwareProfiler::pop_page_from_heap(uint64_t page_id) {
-    // Remove specified page from top_k_heap
+    // 从 top_k_heap 中移除指定页面
     if (top_k_heap.pop(page_id)) {
-        // Also clear the corresponding entry in sparsity_maps
+        // 同时清理 sparsity_maps 中的对应条目
         sparsity_maps.erase(page_id);
+        pending_sparsity_maps.erase(page_id);
+        clear_promotion_confirm_state(page_id);
         // period_sparsity_maps.erase(page_id);
     }
+}
+
+const std::vector<CmsSaturationEpoch>& HardwareProfiler::get_cms_saturation_history() const {
+    return cms_saturation_history;
 }

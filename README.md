@@ -6,6 +6,8 @@
 
 PSPMem is a memory management simulator for CXL-based tiered memory systems that implements intelligent page migration strategies with sparsity awareness and write-sensitive optimizations. The system manages data placement across three memory tiers: Host DDR, CXL DRAM Cache, and CXL NAND, using adaptive policies to minimize access latency and NAND wear.
 
+The `tcad-revision` branch contains the simulator source corresponding to the revised IEEE TCAD submission. The `main` branch is retained as the artifact associated with the original submission.
+
 ## Key Features
 
 - **Sparsity-Aware Migration**: Tracks cache line-level access patterns within pages to migrate only hot data slices
@@ -49,7 +51,10 @@ PSPMem is a memory management simulator for CXL-based tiered memory systems that
 ### Compilation
 
 ```bash
-g++ -std=c++17 -O2 -o main HardwareProfiler.cpp main.cpp MemoryManager.cpp
+g++ -std=c++17 -O2 -o main \
+  HardwareProfiler.cpp \
+  main.cpp \
+  MemoryManager.cpp
 ```
 
 ## Usage
@@ -57,7 +62,8 @@ g++ -std=c++17 -O2 -o main HardwareProfiler.cpp main.cpp MemoryManager.cpp
 ### Basic Execution
 
 ```bash
-./main <trace_file> <host_ddr_mb> <cxl_cache_mb> <cflru_associativity>
+./main <trace_file> <host_ddr_mb> <cxl_cache_mb> <cflru_associativity> \
+  [key=value ...] [--config <file>]
 ```
 
 **Parameters:**
@@ -65,11 +71,15 @@ g++ -std=c++17 -O2 -o main HardwareProfiler.cpp main.cpp MemoryManager.cpp
 - `host_ddr_mb`: Host DDR capacity in MB
 - `cxl_cache_mb`: CXL DRAM cache capacity in MB
 - `cflru_associativity`: Set associativity for CFLRU replacement
+- `key=value`: Optional runtime override; a leading `--` is also accepted
+- `--config <file>`: Optional file containing one `key=value` setting per line
 
 **Example:**
 ```bash
 ./main ../traces/bert_p.trace 32 32 16
 ```
+
+Optional overrides and configuration-file keys are documented in [CONFIG.md](CONFIG.md). Options are applied from left to right, so a later setting overrides an earlier one.
 
 ### Batch Simulations
 
@@ -190,45 +200,13 @@ PSPMem/
 
 ## Configuration Parameters
 
-Key parameters can be adjusted in `types.h`:
-
-### Memory Latencies
-- `HOST_DDR_READ_LATENCY`: 100ns
-- `HOST_DDR_WRITE_LATENCY`: 110ns
-- `CXL_DRAM_READ_LATENCY`: 300ns
-- `CXL_DRAM_WRITE_LATENCY`: 330ns
-- `CXL_NAND_READ_LATENCY`: 75,000ns
-- `CXL_NAND_WRITE_LATENCY`: 900,000ns
-
-### Page and Cache Line
-- `PAGE_SIZE_BYTES`: 4096 (4KB)
-- `CACHE_LINE_SIZE`: 64 bytes
-- `CACHE_LINES_PER_PAGE`: 64
-
-### Count-Min Sketch
-- `CMS_W`: Width (320)
-- `CMS_D`: Depth (2)
-
-### Adaptive Policy
-- `P_INIT`: Initial percentile (0.005)
-- `NEOMEM_P_MIN`: Minimum percentile (0.0001)
-- `NEOMEM_P_MAX`: Maximum percentile (1.0)
-- `k0`, `k1`, `k2`: Adjustment hyperparameters (2.0)
-- `MIGRATION_QUOTA_BYTES_PER_SEC`: 256MB/s
-
-### Intervals
-- `MIGRATION_INTERVAL_NS`: 10ms
-- `THR_UPDATE_INTERVAL_NS`: 100ms
-- `PROFILER_EPOCH_INTERVAL_NS`: 1s
-- `CACHE_LINE_STATS_INTERVAL_NS`: 1s
-
-### CFLRU
-- `CFLRU_ASSOCIATIVITY`: Configurable via command line
-- `CFLRU_CLEAN_EVICTION_RANGE`: 1000
+The revised simulator accepts runtime overrides for the Count-Min Sketch dimensions and counter width, slice granularity, migration timing and budgets, tier latencies, sparse-remapping lookup latency, write-sensitive demotion, WAF accounting granularity, and statistics output. Defaults remain defined in `types.h`; normal runs do not require editing source code. See [CONFIG.md](CONFIG.md) for the public runtime interface and validation constraints.
 
 ## Output Statistics
 
 The simulator provides detailed periodic and final statistics:
+
+It also writes a machine-readable JSON report to `stats.json` by default. Set `stats_json_path=<path>` to select another output path; `unique_stats_enabled=false` disables unique-page/cache-line tracking when that accounting is not needed.
 
 ### Periodic Output (every threshold update interval)
 - Timestamp
@@ -263,6 +241,7 @@ PSPMem/
 ├── UpdatableMinHeap.h        # Min-heap for top-k hot page tracking
 ├── types.h                   # System constants and data structures
 ├── main.cpp                  # Entry point and trace processing
+├── CONFIG.md                 # Runtime configuration reference
 ├── run_simulations_all.sh    # Batch simulation script
 ├── flashLifeCalculator.cpp   # CXL-SSD lifetime estimation tool
 ├── run_flashLifeCalc.sh      # Batch lifetime calculation script
